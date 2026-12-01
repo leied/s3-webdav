@@ -10,6 +10,20 @@ compatibility_flags = ["nodejs_compat"]
 binding = "bucket" # <~ valid JavaScript variable name
 bucket_name = "webdav"
 
+# Per-client-IP request budget. Each request costs 1; a request with wrong
+# credentials costs RATE_LIMIT_FAILED_AUTH_COST (default 50), which allows
+# limit / cost (here 20) password guesses per period. Once the budget is spent
+# every request gets 429, even with valid credentials. Counts are kept per
+# Cloudflare location. Remove this block to disable rate limiting.
+# Docs: https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/
+[[ratelimits]]
+name = "RATE_LIMITER" # <~ don't change this
+namespace_id = "1001" # <~ unique positive integer per account; workers sharing it share counters
+
+  [ratelimits.simple]
+  limit = 1000
+  period = 60 # seconds, 10 or 60
+
 # Docs: https://developers.cloudflare.com/workers/observability/logs/workers-logs/#enable-workers-logs
 [observability]
 enabled = true
