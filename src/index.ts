@@ -879,6 +879,10 @@ async function handle_put(request: Request, bucket: StorageBucket): Promise<Resp
 
 async function handle_delete(request: Request, bucket: StorageBucket): Promise<Response> {
 	let resource_path = make_resource_path(request);
+	if (resource_path === '') {
+		// One request would otherwise erase the whole bucket.
+		return new Response('Forbidden: the root collection cannot be deleted', { status: 403 });
+	}
 	let lockResponse = await assertRecursiveDeletePermission(request, bucket, resource_path);
 	if (lockResponse !== null) {
 		return lockResponse;
@@ -938,6 +942,10 @@ async function handle_mkcol(request: Request, bucket: StorageBucket): Promise<Re
 	}
 
 	let resource_path = make_resource_path(request);
+	if (resource_path === '') {
+		// The root collection always exists.
+		return new Response('Method Not Allowed', { status: 405 });
+	}
 	let lockResponse = await assertLockPermission(request, bucket, resource_path);
 	if (lockResponse !== null) {
 		return lockResponse;
@@ -1184,6 +1192,9 @@ async function handle_copy(request: Request, bucket: StorageBucket): Promise<Res
 	if (isSameOrDescendantPath(resource_path, destination)) {
 		return new Response('Bad Request', { status: 400 });
 	}
+	if (destination === '') {
+		return new Response('Forbidden: the root collection cannot be overwritten', { status: 403 });
+	}
 	let lockResponse = await assertLockPermission(request, bucket, destination);
 	if (lockResponse !== null) {
 		return lockResponse;
@@ -1281,6 +1292,9 @@ async function handle_move(request: Request, bucket: StorageBucket): Promise<Res
 	}
 	if (isSameOrDescendantPath(resource_path, destination)) {
 		return new Response('Bad Request', { status: 400 });
+	}
+	if (destination === '') {
+		return new Response('Forbidden: the root collection cannot be overwritten', { status: 403 });
 	}
 	let sourceLockResponse = await assertLockPermission(request, bucket, resource_path);
 	if (sourceLockResponse !== null) {
@@ -1616,7 +1630,7 @@ function errorResponse(error: unknown): Response {
 			headers['Retry-After'] = Math.ceil(error.retryAfterSeconds).toString();
 		}
 		let message =
-			error.status === 416 ? 'Range Not Satisfiable' : error.status === 503 ? 'Service Unavailable' : 'Bad Gateway';
+			{ 400: 'Bad Request', 416: 'Range Not Satisfiable', 503: 'Service Unavailable' }[error.status] ?? 'Bad Gateway';
 		return new Response(message, { status: error.status, headers });
 	}
 	if (error instanceof ConfigurationError) {

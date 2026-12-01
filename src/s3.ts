@@ -72,6 +72,18 @@ function encodeKey(key: string): string {
 		.join('/');
 }
 
+/**
+ * Keys must map to exactly one object URL. An empty key addresses the bucket
+ * itself (PUT would be CreateBucket), and URL parsing collapses "." and ".."
+ * segments, so with path-style URLs "../other-bucket/key" would reach a
+ * different bucket with the same credentials.
+ */
+function assertAddressableKey(key: string): void {
+	if (key === '' || key.split('/').some((segment) => segment === '.' || segment === '..')) {
+		throw new StorageError(400, `S3 key ${JSON.stringify(key)} cannot be addressed safely`);
+	}
+}
+
 function escapeXml(value: string): string {
 	return value
 		.replaceAll('&', '&amp;')
@@ -232,6 +244,7 @@ export class S3Bucket implements StorageBucket {
 	}
 
 	private objectUrl(key: string): URL {
+		assertAddressableKey(key);
 		let url = new URL(this.baseUrl);
 		url.pathname = `${url.pathname}/${encodeKey(key)}`;
 		return url;
@@ -427,6 +440,7 @@ export class S3Bucket implements StorageBucket {
 	): Promise<StorageObject> {
 		let headers = new Headers(httpMetadataHeaders(httpMetadata));
 		headers.set(CUSTOM_METADATA_HEADER, encodeCustomMetadata(customMetadata));
+		assertAddressableKey(source.key);
 		headers.set('x-amz-copy-source', `/${encodeKey(this.config.bucket)}/${encodeKey(source.key)}`);
 		headers.set('x-amz-metadata-directive', 'REPLACE');
 
