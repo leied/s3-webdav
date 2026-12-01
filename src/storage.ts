@@ -63,6 +63,23 @@ export interface StorageBucket {
 	list(options?: StorageListOptions): Promise<StorageListResult>;
 }
 
+const knownStreamLengths = new WeakMap<ReadableStream, number>();
+
+/**
+ * Wrap `stream` so it carries an exact length. R2 accepts such streams
+ * directly; the S3 backend uses the length as Content-Length instead of
+ * buffering the body.
+ */
+export function withKnownLength(stream: ReadableStream, length: number): ReadableStream {
+	let fixed = stream.pipeThrough(new FixedLengthStream(length));
+	knownStreamLengths.set(fixed, length);
+	return fixed;
+}
+
+export function knownStreamLength(stream: ReadableStream): number | undefined {
+	return knownStreamLengths.get(stream);
+}
+
 /** Thrown by storage backends for failures that map onto a specific HTTP status. */
 export class StorageError extends Error {
 	constructor(
