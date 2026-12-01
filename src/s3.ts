@@ -25,6 +25,19 @@ export interface S3Config {
 	urlStyle: 'path' | 'virtual';
 	/** Maximum number of concurrent HEAD requests used to enrich listings with metadata. */
 	maxConcurrency: number;
+	/** How many times a throttled or failed request is retried (default 4). */
+	maxRetries: number;
+}
+
+/** Backoff for retries: full jitter over an exponentially growing window. */
+const RETRY_BASE_DELAY_MS = 100;
+const RETRY_MAX_DELAY_MS = 5_000;
+/** A Retry-After longer than this is passed on to the client instead of waited out. */
+const MAX_HONOURED_RETRY_AFTER_SECONDS = 10;
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
@@ -218,8 +231,37 @@ export class S3Bucket implements StorageBucket {
 		return url;
 	}
 
+	/**
+	 * Send a signed request, retrying throttling (429, 503 SlowDown) and
+	 * transient 5xx/network failures with exponential backoff and full jitter,
+	 * as S3 providers ask clients to do. Retry-After is honoured when present.
+	 * Streamed bodies cannot be replayed, so those requests are sent once.
+	 */
 	protected async send(url: URL, init: RequestInit): Promise<Response> {
-		return this.client.fetch(url.toString(), init);
+		let replayable = !(init.body instanceof ReadableStream);
+		let maxRetries = replayable ? this.config.maxRetries : 0;
+		for (let attempt = 0; ; attempt++) {
+			let response: Response;
+			try {
+				response = await this.client.fetch(url.toString(), init);
+			} catch (error) {
+				if (attempt >= maxRetries) {
+					throw error;
+				}
+				await sleep(Math.random() * Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** attempt));
+				continue;
+			}
+			if (!RETRYABLE_STATUSES.has(response.status) || attempt >= maxRetries) {
+				return response;
+			}
+			let retryAfter = parseRetryAfter(response.headers.get('Retry-After'));
+			if (retryAfter !== undefined && retryAfter > MAX_HONOURED_RETRY_AFTER_SECONDS) {
+				return response;
+			}
+			await response.body?.cancel();
+			let backoff = Math.random() * Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** attempt);
+			await sleep(Math.max(backoff, (retryAfter ?? 0) * 1000));
+		}
 	}
 
 	private async fail(operation: string, key: string, response: Response): Promise<never> {
