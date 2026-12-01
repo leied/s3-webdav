@@ -33,6 +33,13 @@ namespace_id = "1001" # <~ unique positive integer per account; workers sharing 
   limit = 1000
   period = 60 # seconds, 10 or 60
 
+# File versioning: overwritten and deleted files are kept under /.versions for
+# VERSION_RETENTION_DAYS (default 30, 0 disables). This daily job prunes them.
+# [vars]
+# VERSION_RETENTION_DAYS = "30"
+[triggers]
+crons = ["17 4 * * *"]
+
 # Docs: https://developers.cloudflare.com/workers/observability/logs/workers-logs/#enable-workers-logs
 [observability]
 enabled = true

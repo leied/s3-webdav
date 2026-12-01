@@ -12,7 +12,7 @@ import { DOMParser } from '@xmldom/xmldom';
 import { ConfigurationError, createStorageBucket, type BackendEnv } from './backend';
 import { mapWithConcurrency } from './concurrency';
 import { enforceRateLimit, type RateLimitEnv } from './ratelimit';
-import { isVersionsPath, retentionDays, Versioner, type VersioningEnv } from './versions';
+import { isVersionsPath, pruneVersions, retentionDays, Versioner, type VersioningEnv } from './versions';
 import {
 	StorageError,
 	withKnownLength,
@@ -1872,5 +1872,14 @@ export default {
 		response.headers.set('Access-Control-Max-Age', '86400');
 
 		return response;
+	},
+
+	/** Daily retention job (see [triggers] in wrangler.toml): prune expired versions. */
+	async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+		let days = retentionDays(env);
+		let result = await pruneVersions(createStorageBucket(env), days);
+		console.log(
+			`Version retention (${days} days): deleted ${result.deletedVersions} versions and ${result.deletedCollections} empty folders, kept ${result.keptVersions}`,
+		);
 	},
 };
