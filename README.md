@@ -70,6 +70,16 @@ wrangler.toml binds a [rate limiter](https://developers.cloudflare.com/workers/r
 
 Requests to storage are also limited: collection `COPY`/`MOVE` run at most 6 operations at a time, and the S3 backend backs off and retries when the provider throttles it.
 
+### File versioning (backups)
+
+Like Backblaze B2's file versions, overwritten and deleted files are not lost right away. Before a file is overwritten (`PUT`, or `COPY`/`MOVE` onto it) or deleted (including inside a deleted folder), the worker copies it to `/.versions/<path>/<name>~<timestamp><ext>`, for example `/.versions/docs/report~2026-12-01T20.40.00.123Z.pdf`. If that copy fails, the delete or overwrite does not happen.
+
+- **Restore** a file by copying a version back, e.g. drag it out of `.versions` in your file manager, or `COPY /.versions/docs/report~….pdf` with `Destination: /docs/report.pdf` (the current file is archived first).
+- **Read-only history**: `/.versions` cannot be written, deleted, moved, locked or copied into over WebDAV, so a stolen password or a compromised client cannot erase it.
+- **Retention**: a daily cron trigger (`[triggers]` in wrangler.toml) deletes versions older than `VERSION_RETENTION_DAYS` (default `30`). Set it to `0` to disable versioning; existing versions are then left alone.
+- **Cost**: every overwrite or delete also writes a copy, and versions use storage until they expire. On the S3 backend, deleting a folder costs extra requests per file, which counts against the Workers subrequest limit.
+- **Not an off-site backup**: versions live in the same bucket. They protect against mistakes and malicious clients, not against losing the bucket or the storage account. For that, also enable your provider's own protection (S3/B2 bucket versioning or Object Lock) or replicate the bucket elsewhere.
+
 ### Security notes
 
 - Files are served with `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`, so an uploaded HTML or SVG file cannot run scripts with your cached credentials. PDFs are exempt so browsers can still display them.
