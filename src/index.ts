@@ -9,6 +9,7 @@
  */
 
 import { DOMParser } from '@xmldom/xmldom';
+import type { StorageBucket, StorageObject, StorageObjectBody } from './storage';
 
 export interface Env {
 	// Example binding to R2. Learn more at https://developers.cloudflare.com/workers/runtime-apis/r2/
@@ -19,14 +20,13 @@ export interface Env {
 	PASSWORD: string;
 }
 
-async function* listAll(bucket: R2Bucket, prefix: string, isRecursive: boolean = false) {
+async function* listAll(bucket: StorageBucket, prefix: string, isRecursive: boolean = false) {
 	let cursor: string | undefined = undefined;
 	do {
 		var r2_objects = await bucket.list({
 			prefix: prefix,
 			delimiter: isRecursive ? undefined : '/',
 			cursor: cursor,
-			// @ts-ignore https://developers.cloudflare.com/r2/api/workers/workers-api-reference/#r2listoptions
 			include: ['httpMetadata', 'customMetadata'],
 		});
 
@@ -155,7 +155,7 @@ function getParentPath(resourcePath: string): string {
 	return normalizedPath.split('/').slice(0, -1).join('/');
 }
 
-async function hasCollectionResource(bucket: R2Bucket, resourcePath: string): Promise<boolean> {
+async function hasCollectionResource(bucket: StorageBucket, resourcePath: string): Promise<boolean> {
 	if (resourcePath === '') {
 		return true;
 	}
@@ -567,7 +567,7 @@ function extractLockOwner(body: string): string | undefined {
 	return owner === '' ? undefined : owner;
 }
 
-function fromR2Object(object: R2Object | null | undefined): DavProperties {
+function fromR2Object(object: StorageObject | null | undefined): DavProperties {
 	if (object === null || object === undefined) {
 		return {
 			creationdate: new Date().toUTCString(),
@@ -607,7 +607,7 @@ function fromR2Object(object: R2Object | null | undefined): DavProperties {
 	};
 }
 
-function getLivePropertyValue(object: R2Object | null, property: DeadProperty): string | undefined {
+function getLivePropertyValue(object: StorageObject | null, property: DeadProperty): string | undefined {
 	if (property.namespaceURI !== DAV_NAMESPACE) {
 		return undefined;
 	}
@@ -633,7 +633,7 @@ function make_resource_path(request: Request): string {
 
 async function assertLockPermission(
 	request: Request,
-	bucket: R2Bucket,
+	bucket: StorageBucket,
 	resourcePath: string,
 	options: { ignoreSharedLocksOnTarget?: boolean } = {},
 ): Promise<Response | null> {
@@ -668,7 +668,7 @@ async function assertLockPermission(
 
 async function assertRecursiveDeletePermission(
 	request: Request,
-	bucket: R2Bucket,
+	bucket: StorageBucket,
 	resourcePath: string,
 ): Promise<Response | null> {
 	let lockResponse = await assertLockPermission(request, bucket, resourcePath);
@@ -690,9 +690,9 @@ async function assertRecursiveDeletePermission(
 
 async function findMatchingLock(
 	request: Request,
-	bucket: R2Bucket,
+	bucket: StorageBucket,
 	resourcePath: string,
-): Promise<{ resource: R2Object; lockDetails: LockDetails } | null> {
+): Promise<{ resource: StorageObject; lockDetails: LockDetails } | null> {
 	let lockTokens = getRequestLockTokens(request);
 	for (let current = resourcePath; ; current = current.split('/').slice(0, -1).join('/')) {
 		let resource = await bucket.head(current);
@@ -710,7 +710,7 @@ async function findMatchingLock(
 	return null;
 }
 
-async function handle_head(request: Request, bucket: R2Bucket): Promise<Response> {
+async function handle_head(request: Request, bucket: StorageBucket): Promise<Response> {
 	let response = await handle_get(request, bucket);
 	return new Response(null, {
 		status: response.status,
@@ -719,7 +719,7 @@ async function handle_head(request: Request, bucket: R2Bucket): Promise<Response
 	});
 }
 
-async function handle_get(request: Request, bucket: R2Bucket): Promise<Response> {
+async function handle_get(request: Request, bucket: StorageBucket): Promise<Response> {
 	let resource_path = make_resource_path(request);
 
 	if (request.url.endsWith('/')) {
@@ -759,7 +759,7 @@ async function handle_get(request: Request, bucket: R2Bucket): Promise<Response>
 			range: request.headers,
 		});
 
-		let isR2ObjectBody = (object: R2Object | R2ObjectBody): object is R2ObjectBody => {
+		let isR2ObjectBody = (object: StorageObject | StorageObjectBody): object is StorageObjectBody => {
 			return 'body' in object;
 		};
 
@@ -812,7 +812,7 @@ async function handle_get(request: Request, bucket: R2Bucket): Promise<Response>
 	}
 }
 
-function calcContentRange(object: R2ObjectBody) {
+function calcContentRange(object: StorageObjectBody) {
 	let rangeOffset = 0;
 	let rangeEnd = object.size - 1;
 	if (object.range) {
@@ -830,7 +830,7 @@ function calcContentRange(object: R2ObjectBody) {
 	return { rangeOffset, rangeEnd };
 }
 
-async function handle_put(request: Request, bucket: R2Bucket): Promise<Response> {
+async function handle_put(request: Request, bucket: StorageBucket): Promise<Response> {
 	if (request.url.endsWith('/')) {
 		return new Response('Method Not Allowed', { status: 405 });
 	}
@@ -857,7 +857,7 @@ async function handle_put(request: Request, bucket: R2Bucket): Promise<Response>
 	return existing === null ? new Response('', { status: 201 }) : new Response(null, { status: 204 });
 }
 
-async function handle_delete(request: Request, bucket: R2Bucket): Promise<Response> {
+async function handle_delete(request: Request, bucket: StorageBucket): Promise<Response> {
 	let resource_path = make_resource_path(request);
 	let lockResponse = await assertRecursiveDeletePermission(request, bucket, resource_path);
 	if (lockResponse !== null) {
@@ -912,7 +912,7 @@ async function handle_delete(request: Request, bucket: R2Bucket): Promise<Respon
 	return new Response(null, { status: 204 });
 }
 
-async function handle_mkcol(request: Request, bucket: R2Bucket): Promise<Response> {
+async function handle_mkcol(request: Request, bucket: StorageBucket): Promise<Response> {
 	if ((await request.clone().arrayBuffer()).byteLength > 0) {
 		return new Response('Unsupported Media Type', { status: 415 });
 	}
@@ -942,7 +942,7 @@ async function handle_mkcol(request: Request, bucket: R2Bucket): Promise<Respons
 	return new Response('', { status: 201 });
 }
 
-function generate_propfind_response(object: R2Object | null, propfindRequest: PropfindRequest): string {
+function generate_propfind_response(object: StorageObject | null, propfindRequest: PropfindRequest): string {
 	let href =
 		object === null ? '/' : getResourceHref(object.key, object.customMetadata?.resourcetype === '<collection />');
 	let deadProperties = getDeadProperties(object?.customMetadata);
@@ -991,7 +991,7 @@ function generate_propfind_response(object: R2Object | null, propfindRequest: Pr
 	</response>`;
 }
 
-async function handle_propfind(request: Request, bucket: R2Bucket): Promise<Response> {
+async function handle_propfind(request: Request, bucket: StorageBucket): Promise<Response> {
 	let resource_path = make_resource_path(request);
 	let propfindRequest = parsePropfindRequest(await request.text());
 	if (propfindRequest === null) {
@@ -1050,7 +1050,7 @@ async function handle_propfind(request: Request, bucket: R2Bucket): Promise<Resp
 	});
 }
 
-async function handle_proppatch(request: Request, bucket: R2Bucket): Promise<Response> {
+async function handle_proppatch(request: Request, bucket: StorageBucket): Promise<Response> {
 	const resource_path = make_resource_path(request);
 	let lockResponse = await assertLockPermission(request, bucket, resource_path);
 	if (lockResponse !== null) {
@@ -1150,7 +1150,7 @@ async function handle_proppatch(request: Request, bucket: R2Bucket): Promise<Res
 	});
 }
 
-async function handle_copy(request: Request, bucket: R2Bucket): Promise<Response> {
+async function handle_copy(request: Request, bucket: StorageBucket): Promise<Response> {
 	let resource_path = make_resource_path(request);
 	let dont_overwrite = request.headers.get('Overwrite') === 'F';
 	let destination_header = request.headers.get('Destination');
@@ -1193,7 +1193,7 @@ async function handle_copy(request: Request, bucket: R2Bucket): Promise<Response
 		switch (depth) {
 			case 'infinity': {
 				let prefix = resource_path + '/';
-				const copy = async (object: R2Object) => {
+				const copy = async (object: StorageObject) => {
 					let target = destination + '/' + object.key.slice(prefix.length);
 					target = target.endsWith('/') ? target.slice(0, -1) : target;
 					let src = await bucket.get(object.key);
@@ -1251,7 +1251,7 @@ async function handle_copy(request: Request, bucket: R2Bucket): Promise<Response
 	}
 }
 
-async function handle_move(request: Request, bucket: R2Bucket): Promise<Response> {
+async function handle_move(request: Request, bucket: StorageBucket): Promise<Response> {
 	let resource_path = make_resource_path(request);
 	let overwrite = (request.headers.get('Overwrite') ?? 'T') !== 'F';
 	let destination_header = request.headers.get('Destination');
@@ -1322,7 +1322,7 @@ async function handle_move(request: Request, bucket: R2Bucket): Promise<Response
 		switch (depth) {
 			case 'infinity': {
 				let prefix = resource_path + '/';
-				const move = async (object: R2Object) => {
+				const move = async (object: StorageObject) => {
 					let target = destination + '/' + object.key.slice(prefix.length);
 					target = target.endsWith('/') ? target.slice(0, -1) : target;
 					let src = await bucket.get(object.key);
@@ -1367,7 +1367,7 @@ async function handle_move(request: Request, bucket: R2Bucket): Promise<Response
 	}
 }
 
-async function handle_lock(request: Request, bucket: R2Bucket): Promise<Response> {
+async function handle_lock(request: Request, bucket: StorageBucket): Promise<Response> {
 	let resource_path = make_resource_path(request);
 	let depthHeader = request.headers.get('Depth');
 	if (depthHeader !== null && !VALID_LOCK_DEPTHS.includes(depthHeader as (typeof VALID_LOCK_DEPTHS)[number])) {
@@ -1484,7 +1484,7 @@ async function handle_lock(request: Request, bucket: R2Bucket): Promise<Response
 	);
 }
 
-async function handle_unlock(request: Request, bucket: R2Bucket): Promise<Response> {
+async function handle_unlock(request: Request, bucket: StorageBucket): Promise<Response> {
 	let resource_path = make_resource_path(request);
 	let resource = await bucket.head(resource_path);
 	if (resource === null) {
@@ -1538,7 +1538,7 @@ const SUPPORT_METHODS = [
 	'UNLOCK',
 ];
 
-async function dispatch_handler(request: Request, bucket: R2Bucket): Promise<Response> {
+async function dispatch_handler(request: Request, bucket: StorageBucket): Promise<Response> {
 	switch (request.method) {
 		case 'OPTIONS': {
 			return new Response(null, {
@@ -1605,7 +1605,7 @@ function is_authorized(authorization_header: string, username: string, password:
 
 export default {
 	async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-		const { bucket } = env;
+		const bucket: StorageBucket = env.bucket;
 
 		if (
 			request.method !== 'OPTIONS' &&
