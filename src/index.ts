@@ -943,11 +943,15 @@ async function handle_put(request: Request, bucket: StorageBucket): Promise<Resp
 		request.body !== null && Number.isSafeInteger(declaredLength) && declaredLength > BUFFERED_UPLOAD_LIMIT
 			? withKnownLength(request.body, declaredLength)
 			: await request.arrayBuffer();
-	await bucket.put(resource_path, body, {
+	let written = await bucket.put(resource_path, body, {
 		onlyIf: request.headers,
 		httpMetadata: request.headers,
 		customMetadata: getPreservedCustomMetadata(existing?.customMetadata),
 	});
+	if (written === null) {
+		// An If-Match / If-None-Match precondition failed and nothing was written.
+		return new Response('Precondition Failed', { status: 412 });
+	}
 	return existing === null ? new Response('', { status: 201 }) : new Response(null, { status: 204 });
 }
 
