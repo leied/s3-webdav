@@ -17,6 +17,7 @@
 	},
 	"type": "module",
 	"dependencies": {
-		"@xmldom/xmldom": "^0.8.11"
+		"@xmldom/xmldom": "^0.8.11",
+		"aws4fetch": "^1.0.20"
 	}
 }
