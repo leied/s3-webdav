@@ -10,7 +10,7 @@
 		"format:check": "prettier . --check"
 	},
 	"devDependencies": {
-		"@cloudflare/workers-types": "*",
+		"@cloudflare/workers-types": "^5.20261103.1",
 		"prettier": "^3.1.1",
 		"typescript": "^5.0.4",
 		"wrangler": "^4.157.0"
