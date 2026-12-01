@@ -1394,7 +1394,7 @@ async function handle_move(request: Request, bucket: StorageBucket): Promise<Res
 			}
 		}
 		let deleteResponse = await handle_delete(
-			new Request(new URL(destination_header), {
+			new Request(new URL(destination_header, request.url), {
 				method: 'DELETE',
 				headers: deleteHeaders,
 			}),
