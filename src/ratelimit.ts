@@ -26,6 +26,32 @@ const DEFAULT_FAILED_AUTH_COST = 50;
  */
 const RETRY_AFTER_SECONDS = 60;
 
+/**
+ * Rate-limit key for a client address. IPv6 clients usually control a whole
+ * /64, so keying on the full address would let one client rotate through
+ * 2^64 fresh budgets; group them by /64 instead. IPv4-mapped IPv6 addresses
+ * are treated as IPv4.
+ */
+export function clientKey(ip: string): string {
+	if (!ip.includes(':')) {
+		return `ip:${ip}`;
+	}
+	let mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+	if (mapped) {
+		return `ip:${mapped[1]}`;
+	}
+	let [head, tail] = ip.toLowerCase().split('::', 2) as [string, string | undefined];
+	let headGroups = head === '' ? [] : head.split(':');
+	let tailGroups = tail === undefined || tail === '' ? [] : tail.split(':');
+	let groupCount = (groups: string[]) => groups.reduce((count, group) => count + (group.includes('.') ? 2 : 1), 0);
+	let missing = tail === undefined ? 0 : 8 - groupCount(headGroups) - groupCount(tailGroups);
+	let groups = [...headGroups, ...Array<string>(Math.max(0, missing)).fill('0'), ...tailGroups];
+	let prefix = groups
+		.slice(0, 4)
+		.map((group) => (group.includes('.') ? group : (parseInt(group, 16) || 0).toString(16)));
+	return `ip6:${prefix.join(':')}::/64`;
+}
+
 function failedAuthCost(env: RateLimitEnv): number {
 	let cost = Number(env.RATE_LIMIT_FAILED_AUTH_COST ?? DEFAULT_FAILED_AUTH_COST);
 	return Number.isInteger(cost) && cost >= 1 ? cost : DEFAULT_FAILED_AUTH_COST;
@@ -59,7 +85,7 @@ export async function enforceRateLimit(
 	let clientIp = request.headers.get('CF-Connecting-IP') ?? 'unknown';
 	let delta = outcome === 'failed' ? failedAuthCost(env) : 1;
 	try {
-		let { success } = await limiter.limit({ key: `ip:${clientIp}`, delta });
+		let { success } = await limiter.limit({ key: clientKey(clientIp), delta });
 		if (success) {
 			return null;
 		}
