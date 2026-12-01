@@ -10,12 +10,20 @@
 
 import { DOMParser } from '@xmldom/xmldom';
 import { ConfigurationError, createStorageBucket, type BackendEnv } from './backend';
+import { mapWithConcurrency } from './concurrency';
 import { StorageError, type StorageBucket, type StorageObject, type StorageObjectBody } from './storage';
 
 export interface Env extends BackendEnv {
 	// Variables defined in the "Environment Variables" section of the Wrangler CLI or dashboard
 	USERNAME: string;
 	PASSWORD: string;
+}
+
+/** Workers allow 6 simultaneous outgoing connections per request; R2 calls count towards it. */
+const DEFAULT_FANOUT_CONCURRENCY = 6;
+
+function fanoutConcurrency(bucket: StorageBucket): number {
+	return bucket.maxConcurrency ?? DEFAULT_FANOUT_CONCURRENCY;
 }
 
 async function* listAll(bucket: StorageBucket, prefix: string, isRecursive: boolean = false) {
@@ -1202,11 +1210,8 @@ async function handle_copy(request: Request, bucket: StorageBucket): Promise<Res
 						});
 					}
 				};
-				let promise_array = [copy(resource)];
-				for await (let object of listAll(bucket, prefix, true)) {
-					promise_array.push(copy(object));
-				}
-				await Promise.all(promise_array);
+				await copy(resource);
+				await mapWithConcurrency(listAll(bucket, prefix, true), fanoutConcurrency(bucket), copy);
 				if (destination_exists) {
 					return new Response(null, { status: 204 });
 				} else {
@@ -1332,11 +1337,8 @@ async function handle_move(request: Request, bucket: StorageBucket): Promise<Res
 						await bucket.delete(object.key);
 					}
 				};
-				let promise_array = [move(resource)];
-				for await (let object of listAll(bucket, prefix, true)) {
-					promise_array.push(move(object));
-				}
-				await Promise.all(promise_array);
+				await move(resource);
+				await mapWithConcurrency(listAll(bucket, prefix, true), fanoutConcurrency(bucket), move);
 				if (destination_exists) {
 					return new Response(null, { status: 204 });
 				} else {
