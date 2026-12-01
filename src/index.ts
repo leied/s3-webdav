@@ -623,6 +623,65 @@ function renderPropstat(status: string, properties: string[]): string {
 		</propstat>`;
 }
 
+/** WebDAV XML bodies are small; anything larger is refused before it fills memory. */
+const MAX_XML_BODY_BYTES = 1024 * 1024;
+
+class PayloadTooLargeError extends Error {}
+
+/** Read the request body as text, throwing PayloadTooLargeError past `maxBytes`. */
+async function readBodyText(request: Request, maxBytes: number = MAX_XML_BODY_BYTES): Promise<string> {
+	let declaredLength = Number(request.headers.get('Content-Length') ?? 0);
+	if (declaredLength > maxBytes) {
+		throw new PayloadTooLargeError();
+	}
+	if (request.body === null) {
+		return '';
+	}
+	let reader = request.body.getReader();
+	let chunks: Uint8Array[] = [];
+	let received = 0;
+	for (;;) {
+		let { done, value } = await reader.read();
+		if (done || value === undefined) {
+			break;
+		}
+		received += value.byteLength;
+		if (received > maxBytes) {
+			await reader.cancel();
+			throw new PayloadTooLargeError();
+		}
+		chunks.push(value);
+	}
+	let bytes = new Uint8Array(received);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return new TextDecoder().decode(bytes);
+}
+
+/** True if the request carries at least one body byte, without buffering the body. */
+async function hasRequestBody(request: Request): Promise<boolean> {
+	if (Number(request.headers.get('Content-Length') ?? 0) > 0) {
+		return true;
+	}
+	if (request.body === null) {
+		return false;
+	}
+	let reader = request.body.getReader();
+	for (;;) {
+		let { done, value } = await reader.read();
+		if (done) {
+			return false;
+		}
+		if (value !== undefined && value.byteLength > 0) {
+			await reader.cancel();
+			return true;
+		}
+	}
+}
+
 function make_resource_path(request: Request): string {
 	return decodeResourcePath(new URL(request.url).pathname);
 }
@@ -937,7 +996,7 @@ async function handle_delete(request: Request, bucket: StorageBucket): Promise<R
 }
 
 async function handle_mkcol(request: Request, bucket: StorageBucket): Promise<Response> {
-	if ((await request.clone().arrayBuffer()).byteLength > 0) {
+	if (await hasRequestBody(request)) {
 		return new Response('Unsupported Media Type', { status: 415 });
 	}
 
@@ -1021,7 +1080,7 @@ function generate_propfind_response(object: StorageObject | null, propfindReques
 
 async function handle_propfind(request: Request, bucket: StorageBucket): Promise<Response> {
 	let resource_path = make_resource_path(request);
-	let propfindRequest = parsePropfindRequest(await request.text());
+	let propfindRequest = parsePropfindRequest(await readBodyText(request));
 	if (propfindRequest === null) {
 		return new Response('Bad Request', { status: 400 });
 	}
@@ -1091,7 +1150,7 @@ async function handle_proppatch(request: Request, bucket: StorageBucket): Promis
 		return new Response('Not Found', { status: 404 });
 	}
 
-	const body = await request.text();
+	const body = await readBodyText(request);
 	let parsedRequest = parseProppatchRequest(body);
 	if (parsedRequest === null) {
 		return new Response('Bad Request', { status: 400 });
@@ -1402,7 +1461,7 @@ async function handle_lock(request: Request, bucket: StorageBucket): Promise<Res
 		return new Response('Bad Request', { status: 400 });
 	}
 	let { timeout, expiresAt } = parseTimeout(request.headers.get('Timeout'));
-	let body = await request.text();
+	let body = await readBodyText(request);
 	// Per WebDAV, an empty LOCK request body indicates a lock refresh operation.
 	let requestedScope: LockDetails['scope'] = /<shared\b/i.test(body) ? 'shared' : 'exclusive';
 	let requestLockTokens = getRequestLockTokens(request);
@@ -1623,6 +1682,9 @@ async function dispatch_handler(request: Request, bucket: StorageBucket): Promis
 }
 
 function errorResponse(error: unknown): Response {
+	if (error instanceof PayloadTooLargeError) {
+		return new Response('Payload Too Large', { status: 413 });
+	}
 	if (error instanceof StorageError) {
 		console.error(error.message);
 		let headers: Record<string, string> = {};
