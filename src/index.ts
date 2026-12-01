@@ -553,17 +553,6 @@ function hasAlwaysFalseIfCondition(request: Request): boolean {
 	return ifHeader.includes('<DAV:no-lock>') && !ifHeader.includes('Not <DAV:no-lock>');
 }
 
-function timingSafeEqual(left: Uint8Array, right: Uint8Array): boolean {
-	if (left.byteLength !== right.byteLength) {
-		return false;
-	}
-	let mismatch = 0;
-	for (let index = 0; index < left.byteLength; index++) {
-		mismatch |= left[index] ^ right[index];
-	}
-	return mismatch === 0;
-}
-
 function extractLockOwner(body: string): string | undefined {
 	let owner = body.match(/<owner(?:\s[^>]*)?>([\s\S]*?)<\/owner>/i)?.[1];
 	if (owner === undefined) {
@@ -1613,19 +1602,54 @@ function errorResponse(error: unknown): Response {
 	throw error;
 }
 
-function is_authorized(authorization_header: string, username: string, password: string): boolean {
-	const encoder = new TextEncoder();
+/** Decode `Basic <base64>` credentials as UTF-8 (RFC 7617), or null if malformed. */
+function decodeBasicCredentials(authorizationHeader: string): string | null {
+	let match = authorizationHeader.match(/^Basic[ \t]+([A-Za-z0-9+/]+={0,2})[ \t]*$/i);
+	if (match === null) {
+		return null;
+	}
+	try {
+		let binary = atob(match[1]);
+		return new TextDecoder().decode(Uint8Array.from(binary, (char) => char.charCodeAt(0)));
+	} catch {
+		return null;
+	}
+}
 
-	const header = encoder.encode(authorization_header);
-	const expected = encoder.encode(`Basic ${btoa(`${username}:${password}`)}`);
+async function sha256(value: string): Promise<ArrayBuffer> {
+	return crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+}
 
-	return timingSafeEqual(header, expected);
+/**
+ * Compare digests rather than raw strings so the comparison takes the same
+ * time whatever the lengths, and so non-Latin-1 passwords work.
+ */
+async function is_authorized(authorizationHeader: string, username: string, password: string): Promise<boolean> {
+	let provided = decodeBasicCredentials(authorizationHeader);
+	if (provided === null) {
+		return false;
+	}
+	let [providedDigest, expectedDigest] = await Promise.all([sha256(provided), sha256(`${username}:${password}`)]);
+	// Both digests are 32 bytes, so a constant-time XOR fold leaks nothing about the inputs.
+	let left = new Uint8Array(providedDigest);
+	let right = new Uint8Array(expectedDigest);
+	let mismatch = 0;
+	for (let index = 0; index < left.length; index++) {
+		mismatch |= left[index] ^ right[index];
+	}
+	return mismatch === 0;
 }
 
 export default {
 	async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+		// Without this check, unset secrets made the credentials "undefined:undefined".
+		if (!env.USERNAME || !env.PASSWORD) {
+			console.error('Configuration error: USERNAME and PASSWORD secrets must be set');
+			return new Response('Internal Server Error: credentials are not configured', { status: 500 });
+		}
+
 		let authorization = request.headers.get('Authorization');
-		let authorized = authorization !== null && is_authorized(authorization, env.USERNAME, env.PASSWORD);
+		let authorized = authorization !== null && (await is_authorized(authorization, env.USERNAME, env.PASSWORD));
 
 		// Charge the request before acting on the credential check, so that a
 		// throttled client gets the same 429 whether or not its guess was right.
