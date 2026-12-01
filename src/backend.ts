@@ -16,6 +16,8 @@ export interface BackendEnv {
 	S3_URL_STYLE?: string;
 	/** Upper bound on parallel S3 requests issued for a single WebDAV request (default 6). */
 	S3_MAX_CONCURRENCY?: string;
+	/** Retries for throttled (429/503) or failed S3 requests (default 4, 0 disables). */
+	S3_MAX_RETRIES?: string;
 }
 
 export class ConfigurationError extends Error {
@@ -27,6 +29,7 @@ export class ConfigurationError extends Error {
 
 /** Workers allow 6 simultaneous outgoing connections per request; more just queue. */
 const DEFAULT_MAX_CONCURRENCY = 6;
+const DEFAULT_MAX_RETRIES = 4;
 
 function inferRegion(endpoint: URL): string {
 	let aws = endpoint.hostname.match(/(?:^|\.)s3[.-]([a-z0-9-]+)\.amazonaws\.com$/);
@@ -39,13 +42,13 @@ function inferRegion(endpoint: URL): string {
 	return 'us-east-1';
 }
 
-function parsePositiveInteger(name: string, value: string | undefined, fallback: number): number {
+function parseInteger(name: string, value: string | undefined, fallback: number, minimum: number): number {
 	if (value === undefined || value.trim() === '') {
 		return fallback;
 	}
 	let parsed = Number(value);
-	if (!Number.isInteger(parsed) || parsed < 1) {
-		throw new ConfigurationError(`${name} must be a positive integer`);
+	if (!Number.isInteger(parsed) || parsed < minimum) {
+		throw new ConfigurationError(`${name} must be an integer >= ${minimum}`);
 	}
 	return parsed;
 }
@@ -79,7 +82,8 @@ export function readS3Config(env: BackendEnv): S3Config {
 		secretAccessKey: env.S3_SECRET_ACCESS_KEY!,
 		sessionToken: env.S3_SESSION_TOKEN || undefined,
 		urlStyle,
-		maxConcurrency: parsePositiveInteger('S3_MAX_CONCURRENCY', env.S3_MAX_CONCURRENCY, DEFAULT_MAX_CONCURRENCY),
+		maxConcurrency: parseInteger('S3_MAX_CONCURRENCY', env.S3_MAX_CONCURRENCY, DEFAULT_MAX_CONCURRENCY, 1),
+		maxRetries: parseInteger('S3_MAX_RETRIES', env.S3_MAX_RETRIES, DEFAULT_MAX_RETRIES, 0),
 	};
 }
 
