@@ -227,6 +227,10 @@ export class S3Bucket implements StorageBucket {
 		this.baseUrl = endpoint;
 	}
 
+	get maxConcurrency(): number {
+		return this.config.maxConcurrency;
+	}
+
 	private objectUrl(key: string): URL {
 		let url = new URL(this.baseUrl);
 		url.pathname = `${url.pathname}/${encodeKey(key)}`;

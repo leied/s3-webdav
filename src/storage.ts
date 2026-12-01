@@ -48,6 +48,8 @@ export interface StorageListResult {
 export type StoragePutValue = ReadableStream | ArrayBuffer | ArrayBufferView | string | null;
 
 export interface StorageBucket {
+	/** Preferred upper bound on parallel operations issued for one WebDAV request. */
+	readonly maxConcurrency?: number;
 	head(key: string): Promise<StorageObject | null>;
 	/**
 	 * Resolves to an object with a body on success, an object without a body
