@@ -1,0 +1,27 @@
+# Dependabot reads this file from the default branch.
+# Security updates (e.g. the @xmldom/xmldom advisories) are opened as soon as
+# an advisory is published; cooldown only delays routine version updates so
+# that brand-new releases have time to be vetted.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      # Production dependency (@xmldom/xmldom, aws4fetch) updates stay separate
+      # so a parser fix is never held up by tooling churn.
+      runtime:
+        dependency-type: production
+      tooling:
+        dependency-type: development
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
