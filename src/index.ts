@@ -12,6 +12,7 @@ import { DOMParser } from '@xmldom/xmldom';
 import { ConfigurationError, createStorageBucket, type BackendEnv } from './backend';
 import { mapWithConcurrency } from './concurrency';
 import { enforceRateLimit, type RateLimitEnv } from './ratelimit';
+import { isVersionsPath, retentionDays, Versioner, type VersioningEnv } from './versions';
 import {
 	StorageError,
 	withKnownLength,
@@ -20,7 +21,7 @@ import {
 	type StorageObjectBody,
 } from './storage';
 
-export interface Env extends BackendEnv, RateLimitEnv {
+export interface Env extends BackendEnv, RateLimitEnv, VersioningEnv {
 	// Variables defined in the "Environment Variables" section of the Wrangler CLI or dashboard
 	USERNAME: string;
 	PASSWORD: string;
@@ -918,7 +919,7 @@ function calcContentRange(object: StorageObjectBody) {
 /** Uploads up to this size are buffered (and retryable); larger ones are streamed. */
 const BUFFERED_UPLOAD_LIMIT = 8 * 1024 * 1024;
 
-async function handle_put(request: Request, bucket: StorageBucket): Promise<Response> {
+async function handle_put(request: Request, bucket: StorageBucket, versions: Versioner): Promise<Response> {
 	if (request.url.endsWith('/')) {
 		return new Response('Method Not Allowed', { status: 405 });
 	}
@@ -934,6 +935,10 @@ async function handle_put(request: Request, bucket: StorageBucket): Promise<Resp
 	let dirpath = getParentPath(resource_path);
 	if (!(await hasCollectionResource(bucket, dirpath))) {
 		return new Response('Conflict', { status: 409 });
+	}
+
+	if (existing !== null) {
+		await versions.archive(resource_path);
 	}
 
 	// Stream large uploads instead of holding them in the isolate's 128 MB of
@@ -955,7 +960,7 @@ async function handle_put(request: Request, bucket: StorageBucket): Promise<Resp
 	return existing === null ? new Response('', { status: 201 }) : new Response(null, { status: 204 });
 }
 
-async function handle_delete(request: Request, bucket: StorageBucket): Promise<Response> {
+async function handle_delete(request: Request, bucket: StorageBucket, versions: Versioner): Promise<Response> {
 	let resource_path = make_resource_path(request);
 	if (resource_path === '') {
 		// One request would otherwise erase the whole bucket.
@@ -988,6 +993,8 @@ async function handle_delete(request: Request, bucket: StorageBucket): Promise<R
 	if (resource === null) {
 		return new Response('Not Found', { status: 404 });
 	}
+	// Keep the content recoverable before anything is removed.
+	await versions.archiveTree(resource_path);
 	if (resource.customMetadata?.resourcetype !== '<collection />') {
 		await bucket.delete(resource_path);
 		return new Response(null, { status: 204 });
@@ -1256,7 +1263,7 @@ async function handle_proppatch(request: Request, bucket: StorageBucket): Promis
 	});
 }
 
-async function handle_copy(request: Request, bucket: StorageBucket): Promise<Response> {
+async function handle_copy(request: Request, bucket: StorageBucket, versions: Versioner): Promise<Response> {
 	let resource_path = make_resource_path(request);
 	let dont_overwrite = request.headers.get('Overwrite') === 'F';
 	let destination_header = request.headers.get('Destination');
@@ -1305,6 +1312,9 @@ async function handle_copy(request: Request, bucket: StorageBucket): Promise<Res
 				const copy = async (object: StorageObject) => {
 					let target = destination + '/' + object.key.slice(prefix.length);
 					target = target.endsWith('/') ? target.slice(0, -1) : target;
+					if (destination_exists) {
+						await versions.archive(target);
+					}
 					let src = await bucket.get(object.key);
 					if (src !== null) {
 						await bucket.put(target, src.body, {
@@ -1322,6 +1332,9 @@ async function handle_copy(request: Request, bucket: StorageBucket): Promise<Res
 				}
 			}
 			case '0': {
+				if (destination_exists) {
+					await versions.archive(destination);
+				}
 				let object = await bucket.get(resource.key);
 				if (object === null) {
 					return new Response('Not Found', { status: 404 });
@@ -1341,6 +1354,9 @@ async function handle_copy(request: Request, bucket: StorageBucket): Promise<Res
 			}
 		}
 	} else {
+		if (destination_exists) {
+			await versions.archive(destination);
+		}
 		let src = await bucket.get(resource.key);
 		if (src === null) {
 			return new Response('Not Found', { status: 404 });
@@ -1357,7 +1373,7 @@ async function handle_copy(request: Request, bucket: StorageBucket): Promise<Res
 	}
 }
 
-async function handle_move(request: Request, bucket: StorageBucket): Promise<Response> {
+async function handle_move(request: Request, bucket: StorageBucket, versions: Versioner): Promise<Response> {
 	let resource_path = make_resource_path(request);
 	let overwrite = (request.headers.get('Overwrite') ?? 'T') !== 'F';
 	let destination_header = request.headers.get('Destination');
@@ -1418,6 +1434,7 @@ async function handle_move(request: Request, bucket: StorageBucket): Promise<Res
 				headers: deleteHeaders,
 			}),
 			bucket,
+			versions,
 		);
 		if (!deleteResponse.ok) {
 			return deleteResponse;
@@ -1644,7 +1661,29 @@ const SUPPORT_METHODS = [
 	'UNLOCK',
 ];
 
-async function dispatch_handler(request: Request, bucket: StorageBucket): Promise<Response> {
+/** Methods that change the resource at the request URL. */
+const WRITE_METHODS = new Set(['PUT', 'DELETE', 'MKCOL', 'PROPPATCH', 'LOCK', 'UNLOCK', 'MOVE']);
+
+/**
+ * The version history is read-only over WebDAV so that a stolen password or a
+ * compromised client cannot erase it; only the retention job prunes it.
+ * COPY out of it (to restore a version) is allowed.
+ */
+function guardVersionHistory(request: Request): Response | null {
+	let forbidden = WRITE_METHODS.has(request.method) && isVersionsPath(make_resource_path(request));
+	let destinationHeader = request.headers.get('Destination');
+	if (!forbidden && (request.method === 'COPY' || request.method === 'MOVE') && destinationHeader !== null) {
+		let destination = parseDestinationPath(destinationHeader, request.url);
+		forbidden = destination !== null && isVersionsPath(destination);
+	}
+	return forbidden ? new Response('Forbidden: version history is read-only', { status: 403 }) : null;
+}
+
+async function dispatch_handler(request: Request, bucket: StorageBucket, versions: Versioner): Promise<Response> {
+	let guarded = guardVersionHistory(request);
+	if (guarded !== null) {
+		return guarded;
+	}
 	switch (request.method) {
 		case 'OPTIONS': {
 			return new Response(null, {
@@ -1662,10 +1701,10 @@ async function dispatch_handler(request: Request, bucket: StorageBucket): Promis
 			return await handle_get(request, bucket);
 		}
 		case 'PUT': {
-			return await handle_put(request, bucket);
+			return await handle_put(request, bucket, versions);
 		}
 		case 'DELETE': {
-			return await handle_delete(request, bucket);
+			return await handle_delete(request, bucket, versions);
 		}
 		case 'MKCOL': {
 			return await handle_mkcol(request, bucket);
@@ -1677,10 +1716,10 @@ async function dispatch_handler(request: Request, bucket: StorageBucket): Promis
 			return await handle_proppatch(request, bucket);
 		}
 		case 'COPY': {
-			return await handle_copy(request, bucket);
+			return await handle_copy(request, bucket, versions);
 		}
 		case 'MOVE': {
-			return await handle_move(request, bucket);
+			return await handle_move(request, bucket, versions);
 		}
 		case 'LOCK': {
 			return await handle_lock(request, bucket);
@@ -1792,7 +1831,8 @@ export default {
 
 		let response: Response;
 		try {
-			response = await dispatch_handler(request, createStorageBucket(env));
+			let bucket = createStorageBucket(env);
+			response = await dispatch_handler(request, bucket, new Versioner(bucket, retentionDays(env) > 0));
 		} catch (error) {
 			response = errorResponse(error);
 		}
