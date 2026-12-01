@@ -29,6 +29,8 @@ wrangler secret put USERNAME
 wrangler secret put PASSWORD
 ```
 
+`USERNAME` and `PASSWORD` are required: until both are set, the worker answers every request with `500` instead of serving files.
+
 ### Generic S3 with a custom endpoint
 
 Setting `S3_ENDPOINT` switches the worker to the S3 backend; the R2 binding is then ignored and can be removed.
@@ -67,6 +69,12 @@ Things to know about the S3 backend:
 wrangler.toml binds a [rate limiter](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) as `RATE_LIMITER`, keyed per client IP, with a budget of 1000 per 60 seconds. Each request costs 1, and a request with wrong credentials costs `RATE_LIMIT_FAILED_AUTH_COST` (default 50), which allows about 20 password guesses per minute. Once the budget is spent the client gets `429 Too Many Requests` with `Retry-After`, even with valid credentials, so a locked-out client cannot tell whether a guess was right. Counts are kept per Cloudflare location. Tune `limit`/`period` in wrangler.toml, or remove the block to disable it.
 
 Requests to storage are also limited: collection `COPY`/`MOVE` run at most 6 operations at a time, and the S3 backend backs off and retries when the provider throttles it.
+
+### Security notes
+
+- Files are served with `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`, so an uploaded HTML or SVG file cannot run scripts with your cached credentials. PDFs are exempt so browsers can still display them.
+- The root collection cannot be deleted, created or overwritten (`DELETE /` returns `403`).
+- WebDAV XML request bodies are limited to 1 MiB. Uploads over 8 MiB with a `Content-Length` are streamed rather than buffered.
 
 ## Development
 
