@@ -9,12 +9,10 @@
  */
 
 import { DOMParser } from '@xmldom/xmldom';
-import type { StorageBucket, StorageObject, StorageObjectBody } from './storage';
+import { ConfigurationError, createStorageBucket, type BackendEnv } from './backend';
+import { StorageError, type StorageBucket, type StorageObject, type StorageObjectBody } from './storage';
 
-export interface Env {
-	// Example binding to R2. Learn more at https://developers.cloudflare.com/workers/runtime-apis/r2/
-	bucket: R2Bucket;
-
+export interface Env extends BackendEnv {
 	// Variables defined in the "Environment Variables" section of the Wrangler CLI or dashboard
 	USERNAME: string;
 	PASSWORD: string;
@@ -1594,6 +1592,24 @@ async function dispatch_handler(request: Request, bucket: StorageBucket): Promis
 	}
 }
 
+function errorResponse(error: unknown): Response {
+	if (error instanceof StorageError) {
+		console.error(error.message);
+		let headers: Record<string, string> = {};
+		if (error.retryAfterSeconds !== undefined) {
+			headers['Retry-After'] = Math.ceil(error.retryAfterSeconds).toString();
+		}
+		let message =
+			error.status === 416 ? 'Range Not Satisfiable' : error.status === 503 ? 'Service Unavailable' : 'Bad Gateway';
+		return new Response(message, { status: error.status, headers });
+	}
+	if (error instanceof ConfigurationError) {
+		console.error(`Configuration error: ${error.message}`);
+		return new Response('Internal Server Error: storage backend is misconfigured', { status: 500 });
+	}
+	throw error;
+}
+
 function is_authorized(authorization_header: string, username: string, password: string): boolean {
 	const encoder = new TextEncoder();
 
@@ -1605,8 +1621,6 @@ function is_authorized(authorization_header: string, username: string, password:
 
 export default {
 	async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-		const bucket: StorageBucket = env.bucket;
-
 		if (
 			request.method !== 'OPTIONS' &&
 			!is_authorized(request.headers.get('Authorization') ?? '', env.USERNAME, env.PASSWORD)
@@ -1619,7 +1633,12 @@ export default {
 			});
 		}
 
-		let response: Response = await dispatch_handler(request, bucket);
+		let response: Response;
+		try {
+			response = await dispatch_handler(request, createStorageBucket(env));
+		} catch (error) {
+			response = errorResponse(error);
+		}
 
 		// Set CORS headers
 		response.headers.set('Access-Control-Allow-Origin', request.headers.get('Origin') ?? '*');
