@@ -11,9 +11,10 @@
 import { DOMParser } from '@xmldom/xmldom';
 import { ConfigurationError, createStorageBucket, type BackendEnv } from './backend';
 import { mapWithConcurrency } from './concurrency';
+import { enforceRateLimit, type RateLimitEnv } from './ratelimit';
 import { StorageError, type StorageBucket, type StorageObject, type StorageObjectBody } from './storage';
 
-export interface Env extends BackendEnv {
+export interface Env extends BackendEnv, RateLimitEnv {
 	// Variables defined in the "Environment Variables" section of the Wrangler CLI or dashboard
 	USERNAME: string;
 	PASSWORD: string;
@@ -1623,10 +1624,21 @@ function is_authorized(authorization_header: string, username: string, password:
 
 export default {
 	async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-		if (
-			request.method !== 'OPTIONS' &&
-			!is_authorized(request.headers.get('Authorization') ?? '', env.USERNAME, env.PASSWORD)
-		) {
+		let authorization = request.headers.get('Authorization');
+		let authorized = authorization !== null && is_authorized(authorization, env.USERNAME, env.PASSWORD);
+
+		// Charge the request before acting on the credential check, so that a
+		// throttled client gets the same 429 whether or not its guess was right.
+		let throttled = await enforceRateLimit(
+			request,
+			env,
+			authorized ? 'authorized' : authorization === null ? 'anonymous' : 'failed',
+		);
+		if (throttled !== null) {
+			return throttled;
+		}
+
+		if (request.method !== 'OPTIONS' && !authorized) {
 			return new Response('Unauthorized', {
 				status: 401,
 				headers: {
