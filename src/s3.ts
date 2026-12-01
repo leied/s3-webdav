@@ -50,8 +50,18 @@ const CONDITIONAL_GET_HEADERS = ['If-Match', 'If-None-Match', 'If-Modified-Since
 const CONDITIONAL_PUT_HEADERS = ['If-Match', 'If-None-Match'] as const;
 const DELETE_OBJECTS_BATCH_SIZE = 1000;
 
-/** Bodies returned by `get()`, with their exact length, so they can be re-uploaded without buffering. */
-const knownBodyLengths = new WeakMap<ReadableStream, number>();
+/**
+ * Full-object bodies returned by `get()`, with the key and size they came
+ * from. Handlers copy or rewrite objects as `put(dst, (await get(src)).body)`;
+ * recognising those bodies lets `put()` use a server-side CopyObject instead
+ * of streaming the data through the Worker.
+ */
+const bodySources = new WeakMap<ReadableStream, { key: string; size: number }>();
+
+/** Single-request CopyObject is limited to 5 GiB. */
+const MAX_COPY_OBJECT_SIZE = 5 * 1024 ** 3;
+/** CopyObject can fail after a 200 status; these error codes are worth retrying. */
+const RETRYABLE_ERROR_CODES = new Set(['SlowDown', 'InternalError', 'ServiceUnavailable', 'RequestTimeout']);
 
 function encodeKey(key: string): string {
 	return key
@@ -339,7 +349,7 @@ export class S3Bucket implements StorageBucket {
 			let total = response.headers.get('Content-Range')?.match(/\/(\d+)$/)?.[1];
 			object.size = total === undefined ? object.size : Number(total);
 		} else {
-			knownBodyLengths.set(body, object.size);
+			bodySources.set(body, { key, size: object.size });
 		}
 		return { ...object, body };
 	}
@@ -361,11 +371,15 @@ export class S3Bucket implements StorageBucket {
 			body = new Uint8Array();
 			size = 0;
 		} else if (value instanceof ReadableStream) {
-			let knownLength = knownBodyLengths.get(value);
-			if (knownLength !== undefined) {
+			let source = bodySources.get(value);
+			if (source !== undefined && source.size <= MAX_COPY_OBJECT_SIZE && options.onlyIf === undefined) {
+				await value.cancel();
+				return this.copy(source, key, httpMetadata, options.customMetadata ?? {});
+			}
+			if (source !== undefined) {
 				// S3 rejects chunked uploads, so give the stream a fixed Content-Length.
-				body = value.pipeThrough(new FixedLengthStream(knownLength));
-				size = knownLength;
+				body = value.pipeThrough(new FixedLengthStream(source.size));
+				size = source.size;
 			} else {
 				let buffer = await new Response(value).arrayBuffer();
 				body = buffer;
@@ -398,6 +412,43 @@ export class S3Bucket implements StorageBucket {
 			httpMetadata,
 			customMetadata: options.customMetadata ?? {},
 		};
+	}
+
+	/** Server-side copy that replaces the destination's metadata (also used to rewrite metadata in place). */
+	private async copy(
+		source: { key: string; size: number },
+		key: string,
+		httpMetadata: R2HTTPMetadata,
+		customMetadata: Record<string, string>,
+	): Promise<StorageObject> {
+		let headers = new Headers(httpMetadataHeaders(httpMetadata));
+		headers.set(CUSTOM_METADATA_HEADER, encodeCustomMetadata(customMetadata));
+		headers.set('x-amz-copy-source', `/${encodeKey(this.config.bucket)}/${encodeKey(source.key)}`);
+		headers.set('x-amz-metadata-directive', 'REPLACE');
+
+		for (let attempt = 0; ; attempt++) {
+			let response = await this.send(this.objectUrl(key), { method: 'PUT', headers });
+			if (!response.ok) {
+				return this.fail('CopyObject', key, response);
+			}
+			// CopyObject may report an error inside a 200 response.
+			let result = await response.text();
+			let code = result.match(/<Error>[\s\S]*?<Code>([^<]*)<\/Code>/)?.[1];
+			if (code === undefined) {
+				return {
+					key,
+					size: source.size,
+					etag: unquoteEtag(result.match(/<ETag>([^<]*)<\/ETag>/)?.[1]?.replaceAll('&quot;', '"') ?? null),
+					uploaded: new Date(),
+					httpMetadata,
+					customMetadata,
+				};
+			}
+			if (!RETRYABLE_ERROR_CODES.has(code) || attempt >= this.config.maxRetries) {
+				throw new StorageError(RETRYABLE_ERROR_CODES.has(code) ? 503 : 502, `S3 CopyObject ${key} failed: ${code}`);
+			}
+			await sleep(Math.random() * Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** attempt));
+		}
 	}
 
 	async delete(keys: string | string[]): Promise<void> {
