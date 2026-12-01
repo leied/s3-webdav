@@ -12,7 +12,13 @@ import { DOMParser } from '@xmldom/xmldom';
 import { ConfigurationError, createStorageBucket, type BackendEnv } from './backend';
 import { mapWithConcurrency } from './concurrency';
 import { enforceRateLimit, type RateLimitEnv } from './ratelimit';
-import { StorageError, type StorageBucket, type StorageObject, type StorageObjectBody } from './storage';
+import {
+	StorageError,
+	withKnownLength,
+	type StorageBucket,
+	type StorageObject,
+	type StorageObjectBody,
+} from './storage';
 
 export interface Env extends BackendEnv, RateLimitEnv {
 	// Variables defined in the "Environment Variables" section of the Wrangler CLI or dashboard
@@ -909,6 +915,9 @@ function calcContentRange(object: StorageObjectBody) {
 	return { rangeOffset, rangeEnd };
 }
 
+/** Uploads up to this size are buffered (and retryable); larger ones are streamed. */
+const BUFFERED_UPLOAD_LIMIT = 8 * 1024 * 1024;
+
 async function handle_put(request: Request, bucket: StorageBucket): Promise<Response> {
 	if (request.url.endsWith('/')) {
 		return new Response('Method Not Allowed', { status: 405 });
@@ -927,7 +936,13 @@ async function handle_put(request: Request, bucket: StorageBucket): Promise<Resp
 		return new Response('Conflict', { status: 409 });
 	}
 
-	let body = await request.arrayBuffer();
+	// Stream large uploads instead of holding them in the isolate's 128 MB of
+	// memory. Small ones stay buffered so the S3 backend can retry them.
+	let declaredLength = Number(request.headers.get('Content-Length') ?? NaN);
+	let body =
+		request.body !== null && Number.isSafeInteger(declaredLength) && declaredLength > BUFFERED_UPLOAD_LIMIT
+			? withKnownLength(request.body, declaredLength)
+			: await request.arrayBuffer();
 	await bucket.put(resource_path, body, {
 		onlyIf: request.headers,
 		httpMetadata: request.headers,

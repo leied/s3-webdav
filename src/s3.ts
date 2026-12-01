@@ -2,6 +2,7 @@ import { AwsClient } from 'aws4fetch';
 import { DOMParser } from '@xmldom/xmldom';
 import { mapWithConcurrency } from './concurrency';
 import {
+	knownStreamLength,
 	StorageError,
 	type StorageBucket,
 	type StorageGetOptions,
@@ -393,10 +394,14 @@ export class S3Bucket implements StorageBucket {
 				await value.cancel();
 				return this.copy(source, key, httpMetadata, options.customMetadata ?? {});
 			}
+			let declaredLength = knownStreamLength(value);
 			if (source !== undefined) {
 				// S3 rejects chunked uploads, so give the stream a fixed Content-Length.
 				body = value.pipeThrough(new FixedLengthStream(source.size));
 				size = source.size;
+			} else if (declaredLength !== undefined) {
+				body = value;
+				size = declaredLength;
 			} else {
 				let buffer = await new Response(value).arrayBuffer();
 				body = buffer;
