@@ -2,11 +2,15 @@
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/abersheeran/r2-webdav)
 
-Use Cloudflare Workers to provide a WebDav interface for Cloudflare R2.
+Use Cloudflare Workers to provide a WebDav interface for Cloudflare R2 or any S3-compatible storage.
 
 Currently the server advertises WebDAV Class 1 and Class 2 (LOCK/UNLOCK) support.
 
 ## Usage
+
+The worker stores files either in an R2 bucket bound to the worker, or in any S3-compatible bucket reached over its API endpoint (AWS S3, MinIO, Backblaze B2, Wasabi, R2's S3 API, ...).
+
+### R2 binding
 
 Change wrangler.toml to your own.
 
@@ -25,6 +29,45 @@ wrangler secret put USERNAME
 wrangler secret put PASSWORD
 ```
 
+### Generic S3 with a custom endpoint
+
+Setting `S3_ENDPOINT` switches the worker to the S3 backend; the R2 binding is then ignored and can be removed.
+
+| Variable               | Required | Description                                                                                              |
+| ---------------------- | -------- | -------------------------------------------------------------------------------------------------------- |
+| `S3_ENDPOINT`          | yes      | API base URL, e.g. `https://s3.eu-west-1.amazonaws.com`, `https://<account>.r2.cloudflarestorage.com`    |
+| `S3_BUCKET`            | yes      | Bucket name                                                                                              |
+| `S3_ACCESS_KEY_ID`     | yes      | Access key (store as a secret)                                                                           |
+| `S3_SECRET_ACCESS_KEY` | yes      | Secret key (store as a secret)                                                                           |
+| `S3_SESSION_TOKEN`     | no       | Session token for temporary credentials                                                                  |
+| `S3_REGION`            | no       | Signing region. Inferred for AWS (`s3.<region>.amazonaws.com`) and R2 (`auto`), otherwise `us-east-1`    |
+| `S3_URL_STYLE`         | no       | `path` (default, `https://endpoint/bucket/key`) or `virtual` (`https://bucket.endpoint/key`)             |
+| `S3_MAX_CONCURRENCY`   | no       | Max parallel S3 requests per WebDAV request (default `6`, the Workers simultaneous-connection limit)     |
+| `S3_MAX_RETRIES`       | no       | Retries for throttled (`429`, `503 SlowDown`) or failed requests, with exponential backoff (default `4`) |
+
+```toml
+[vars]
+S3_ENDPOINT = "https://s3.eu-west-1.amazonaws.com"
+S3_BUCKET = "webdav"
+```
+
+```bash
+wrangler secret put S3_ACCESS_KEY_ID
+wrangler secret put S3_SECRET_ACCESS_KEY
+```
+
+Things to know about the S3 backend:
+
+- Every S3 call is a [subrequest](https://developers.cloudflare.com/workers/platform/limits/#subrequests). S3 listings carry no metadata, so a `PROPFIND` costs one `HEAD` per entry; on the Workers Free plan (50 subrequests per request) folders with more than about 45 entries cannot be listed. Use Workers Paid or the R2 binding for larger folders.
+- WebDAV metadata (collection markers, locks, dead properties) is stored as JSON in the `x-amz-meta-webdav` header. AWS caps user metadata at 2 KB per object, which limits how many custom properties a file can hold.
+- Copies, moves and property/lock updates use server-side `CopyObject`, so data does not stream through the worker (objects up to 5 GiB).
+
+### Rate limiting
+
+wrangler.toml binds a [rate limiter](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) as `RATE_LIMITER`, keyed per client IP, with a budget of 1000 per 60 seconds. Each request costs 1, and a request with wrong credentials costs `RATE_LIMIT_FAILED_AUTH_COST` (default 50), which allows about 20 password guesses per minute. Once the budget is spent the client gets `429 Too Many Requests` with `Retry-After`, even with valid credentials, so a locked-out client cannot tell whether a guess was right. Counts are kept per Cloudflare location. Tune `limit`/`period` in wrangler.toml, or remove the block to disable it.
+
+Requests to storage are also limited: collection `COPY`/`MOVE` run at most 6 operations at a time, and the S3 backend backs off and retries when the provider throttles it.
+
 ## Development
 
 With `wrangler`, you can run and deploy your Worker with the following commands:
@@ -41,5 +84,5 @@ $ npm run deploy
 
 Use [litmus](https://github.com/notroj/litmus) to test.
 
-GitHub Actions runs the `basic`, `copymove`, `props`, and `locks` litmus suites against `wrangler dev --local`.
+GitHub Actions runs the `basic`, `copymove`, `props`, and `locks` litmus suites against `wrangler dev --local`, once with the R2 binding and once with the S3 backend pointed at a [moto](https://github.com/getmoto/moto) S3 server.
 The `http` suite is currently excluded because local Workers runs still time out on the interim `Expect: 100-continue` response check.
