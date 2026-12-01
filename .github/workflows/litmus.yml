@@ -11,12 +11,18 @@ permissions:
 
 jobs:
   litmus:
+    name: litmus (${{ matrix.backend }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [r2, s3]
     env:
       TEST_USERNAME: test
       TEST_PASSWORD: test
       WRANGLER_PORT: 8787
+      S3_PORT: 5000
 
     steps:
       - name: Check out repository
@@ -36,12 +42,41 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y litmus
 
+      - name: Set up Python
+        if: matrix.backend == 's3'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # moto emulates an S3-compatible endpoint for the generic S3 backend.
+      - name: Start S3 server
+        if: matrix.backend == 's3'
+        run: |
+          pip install 'moto[server]==5.2.6'
+          nohup moto_server -H 127.0.0.1 -p "${S3_PORT}" > /tmp/moto.log 2>&1 &
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent -X PUT "http://127.0.0.1:${S3_PORT}/webdav" > /dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat /tmp/moto.log
+          exit 1
+
       - name: Configure development credentials
         run: |
           cat <<EOF > .dev.vars
           USERNAME=${TEST_USERNAME}
           PASSWORD=${TEST_PASSWORD}
           EOF
+          if [ "${{ matrix.backend }}" = "s3" ]; then
+            cat <<EOF >> .dev.vars
+          S3_ENDPOINT=http://127.0.0.1:${S3_PORT}
+          S3_BUCKET=webdav
+          S3_ACCESS_KEY_ID=test
+          S3_SECRET_ACCESS_KEY=test
+          EOF
+          fi
 
       - name: Start Wrangler
         run: |
@@ -64,9 +99,11 @@ jobs:
           TESTS: basic copymove props locks
         run: TESTS="$TESTS" litmus -k "http://127.0.0.1:${WRANGLER_PORT}/" "${TEST_USERNAME}" "${TEST_PASSWORD}"
 
-      - name: Print Wrangler log on failure
+      - name: Print logs on failure
         if: failure()
-        run: cat /tmp/wrangler.log
+        run: |
+          cat /tmp/wrangler.log
+          if [ -f /tmp/moto.log ]; then tail -n 200 /tmp/moto.log; fi
 
       - name: Stop Wrangler
         if: always()
