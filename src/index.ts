@@ -747,7 +747,11 @@ async function handle_get(request: Request, bucket: StorageBucket): Promise<Resp
 
 		return new Response(pageSource, {
 			status: 200,
-			headers: { 'Content-Type': 'text/html; charset=utf-8' },
+			headers: {
+				'Content-Type': 'text/html; charset=utf-8',
+				'Content-Security-Policy': LISTING_CSP,
+				'X-Content-Type-Options': 'nosniff',
+			},
 		});
 	} else {
 		let object = await bucket.get(resource_path, {
@@ -774,6 +778,7 @@ async function handle_get(request: Request, bucket: StorageBucket): Promise<Resp
 				status: rangeRequested ? 206 : 200,
 				headers: {
 					'Accept-Ranges': 'bytes',
+					...storedContentSecurityHeaders(object.httpMetadata?.contentType),
 					'Content-Type': object.httpMetadata?.contentType ?? 'application/octet-stream',
 					'Content-Length': contentLength.toString(),
 					...(rangeRequested ? { 'Content-Range': `bytes ${rangeOffset}-${rangeEnd}/${object.size}` } : {}),
@@ -806,6 +811,25 @@ async function handle_get(request: Request, bucket: StorageBucket): Promise<Resp
 			});
 		}
 	}
+}
+
+/** The directory listing only needs its inline stylesheet. */
+const LISTING_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'";
+
+/**
+ * Stored files are served from the WebDAV origin, where the browser has
+ * cached the Basic credentials. An uploaded HTML or SVG file could otherwise
+ * run script that drives the WebDAV API as the user, so run stored documents
+ * in a CSP sandbox (opaque origin, no scripts) and disable MIME sniffing.
+ * PDFs are exempt because browsers refuse to render them in a sandbox; their
+ * scripts run in the viewer's origin, not this one.
+ */
+function storedContentSecurityHeaders(contentType: string | undefined): Record<string, string> {
+	let essence = (contentType ?? '').split(';')[0].trim().toLowerCase();
+	return {
+		'X-Content-Type-Options': 'nosniff',
+		...(essence === 'application/pdf' ? {} : { 'Content-Security-Policy': 'sandbox' }),
+	};
 }
 
 function calcContentRange(object: StorageObjectBody) {
